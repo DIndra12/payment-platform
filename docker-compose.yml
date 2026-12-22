@@ -29,6 +29,12 @@ services:
       - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
       - KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
       - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/bitnami/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
 
   keycloak:
     image: quay.io/keycloak/keycloak:24.0
@@ -156,6 +162,115 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Application services. Opt-in so `docker compose up` / start-all.bat keep
+  # starting only the infrastructure (the services then run on the host).
+  #   docker compose --profile apps up -d --build
+  # Inside the compose network, services reach each other by service name and
+  # Kafka via its in-network listener kafka:9092.
+  # ---------------------------------------------------------------------------
+  account-service:
+    profiles: ["apps"]
+    build:
+      context: .
+      dockerfile: account-service/Dockerfile
+    image: payments/account-service:local
+    container_name: payments-account-service
+    environment: &app-env
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      JAVA_TOOL_OPTIONS: "-Xmx384m"
+    # Not published: reachable only from the compose network (like the AWS security groups).
+    expose:
+      - "8081"
+    depends_on: &app-deps
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  fraud-service:
+    profiles: ["apps"]
+    build:
+      context: .
+      dockerfile: fraud-service/Dockerfile
+    image: payments/fraud-service:local
+    container_name: payments-fraud-service
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx384m"
+    # Not published: reachable only from the compose network (like the AWS security groups).
+    expose:
+      - "8082"
+
+  payment-service:
+    profiles: ["apps"]
+    build:
+      context: .
+      dockerfile: payment-service/Dockerfile
+    image: payments/payment-service:local
+    container_name: payments-payment-service
+    environment:
+      <<: *app-env
+      ACCOUNT_SERVICE_URL: http://account-service:8081
+      FRAUD_SERVICE_URL: http://fraud-service:8082
+    # Not published: reachable only from the compose network (like the AWS security groups).
+    expose:
+      - "8083"
+    depends_on: *app-deps
+
+  notification-service:
+    profiles: ["apps"]
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    image: payments/notification-service:local
+    container_name: payments-notification-service
+    environment: *app-env
+    # Not published: reachable only from the compose network (like the AWS security groups).
+    expose:
+      - "8084"
+    depends_on: *app-deps
+
+  transaction-history-service:
+    profiles: ["apps"]
+    build:
+      context: .
+      dockerfile: transaction-history-service/Dockerfile
+    image: payments/transaction-history-service:local
+    container_name: payments-transaction-history-service
+    environment: *app-env
+    # Not published: reachable only from the compose network (like the AWS security groups).
+    expose:
+      - "8085"
+    depends_on: *app-deps
+
+  api-gateway-service:
+    profiles: ["apps"]
+    build:
+      context: .
+      dockerfile: api-gateway-service/Dockerfile
+    image: payments/api-gateway-service:local
+    container_name: payments-api-gateway-service
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx384m"
+      ACCOUNT_SERVICE_URL: http://account-service:8081
+      PAYMENT_SERVICE_URL: http://payment-service:8083
+      FRAUD_SERVICE_URL: http://fraud-service:8082
+      NOTIFICATION_SERVICE_URL: http://notification-service:8084
+      TRANSACTION_HISTORY_SERVICE_URL: http://transaction-history-service:8085
+      # Tokens are obtained through the host-mapped port, so their `iss` claim is
+      # http://localhost:8090/...; the JWKS is fetched over the compose network.
+      KEYCLOAK_ISSUER_URI: http://localhost:8090/realms/payment-platform
+      KEYCLOAK_JWK_SET_URI: http://keycloak:8080/realms/payment-platform/protocol/openid-connect/certs
+    ports:
+      - "8080:8080"
+    depends_on:
+      keycloak:
+        condition: service_healthy
 
 volumes:
   prometheus-data:

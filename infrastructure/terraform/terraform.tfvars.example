@@ -1,0 +1,32 @@
+# Copy to terraform.tfvars and adjust. terraform.tfvars is git-ignored.
+
+region      = "ap-south-1"
+environment = "dev"
+
+# Required: an Aurora PostgreSQL 16.x version available in your region. List them with:
+#   aws rds describe-db-engine-versions --engine aurora-postgresql --region ap-south-1 --query "DBEngineVersions[?starts_with(EngineVersion,'16.')].EngineVersion" --output text
+aurora_engine_version = "16.x"
+
+# Identity provider: Keycloak runs on ECS by default (deploy_keycloak = true), nothing to set.
+# To use an external provider instead (e.g. Cognito), uncomment:
+# deploy_keycloak  = false
+# oidc_issuer_uri  = "https://cognito-idp.ap-south-1.amazonaws.com/<pool-id>"
+# oidc_jwk_set_uri = "https://cognito-idp.ap-south-1.amazonaws.com/<pool-id>/.well-known/jwks.json"
+
+# Step 1 of the deployment: infrastructure only, no running tasks.
+# Set to true once the images have been pushed to ECR.
+deploy_services = false
+
+# HTTPS (recommended). With a certificate, also set public_hostname to the name it covers
+# and point that DNS name at the ALB.
+# certificate_arn = "arn:aws:acm:ap-south-1:123456789012:certificate/xxxxxxxx"
+# public_hostname = "api.example.com"
+
+# Production-leaning settings:
+# protect_data           = true
+# single_nat_gateway     = false
+# az_count               = 3
+# msk_broker_count       = 3
+# aurora_instance_count  = 2
+# image_tag_mutability   = "IMMUTABLE"
+# image_tag              = "<git-sha>"

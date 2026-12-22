@@ -31,7 +31,7 @@ spring:
 
   kafka:
     # 9094 is the EXTERNAL listener docker-compose exposes on the host.
-    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9094}
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9094}
     consumer:
       # Own consumer group: this service consumes payment.completed completely
       # independently of notification-service, and its offsets are its own.

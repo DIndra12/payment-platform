@@ -9,6 +9,7 @@ import org.springframework.cloud.gateway.route.RouteLocator;
 import org.springframework.cloud.gateway.route.builder.RouteLocatorBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpStatus;
 
 /**
  * Gateway Configuration
@@ -84,6 +85,30 @@ public class GatewayConfig {
         log.info("Initializing gateway routes...");
 
         return builder.routes()
+
+                // Route 0: Internal-only operations. Must stay first (routes match in order).
+                //
+                // These endpoints exist for service-to-service calls (payment-service's saga calls
+                // account debit/credit and fraud evaluation directly, not through the gateway).
+                // Letting an authenticated end user reach them would allow moving money without a
+                // payment record or fraud check. JWT is validated first, so unauthenticated callers
+                // still get 401; authenticated callers get 403 and the request never reaches a backend.
+                .route("internal-only", r -> r
+                        .path("/api/v1/accounts/*/debit",
+                              "/api/v1/accounts/*/credit",
+                              "/api/v1/risk/**")
+                        .filters(f -> f
+                                .filter(jwtAuthenticationFilter.apply(new JwtAuthenticationFilter.Config()))
+                                .filter((exchange, chain) -> {
+                                    log.warn("Blocked external call to internal endpoint {} {}",
+                                            exchange.getRequest().getMethod(),
+                                            exchange.getRequest().getPath());
+                                    exchange.getResponse().setStatusCode(HttpStatus.FORBIDDEN);
+                                    return exchange.getResponse().setComplete();
+                                })
+                        )
+                        .uri("no://op")
+                )
 
                 // Route 1: Account Service
                 .route("account-service", r -> r

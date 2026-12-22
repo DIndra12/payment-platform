@@ -21,6 +21,7 @@ import org.springframework.kafka.test.utils.KafkaTestUtils;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.TestPropertySource;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -53,6 +54,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest
 @Testcontainers
 @ActiveProfiles("test")
+@TestPropertySource(properties = {
+        // application-test.yml disables the publisher; this test exists to exercise it.
+        "outbox.publisher.enabled=true",
+        // application-test.yml sets acks=none, which Kafka rejects (valid: all, -1, 0, 1).
+        "spring.kafka.producer.acks=1"
+})
 class OutboxPublisherTest {
 
     private static final String TOPIC = "payment.initiated";

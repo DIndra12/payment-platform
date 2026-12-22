@@ -22,6 +22,11 @@ ADMIN_USER="${KEYCLOAK_ADMIN:-admin}"
 ADMIN_PASSWORD="${KEYCLOAK_ADMIN_PASSWORD:-admin}"
 REALM="payment-platform"
 CLIENT_ID="payment-api"
+# Password for the test users below. Local default kept for docker-compose; AWS passes a generated one.
+TEST_USER_PASSWORD="${TEST_USER_PASSWORD:-password123}"
+# Keycloak's realm default is "external" (HTTPS required for non-private client IPs).
+# Set to "none" only for an HTTP-only dev deployment behind a public load balancer.
+REALM_SSL_REQUIRED="${REALM_SSL_REQUIRED:-external}"
 
 echo "Starting Keycloak initialization..."
 echo "Keycloak URL: $KEYCLOAK_URL"
@@ -78,8 +83,16 @@ curl -s -X POST \
   -d '{
     "realm": "'$REALM'",
     "enabled": true,
+    "sslRequired": "'$REALM_SSL_REQUIRED'",
     "displayName": "Payment Platform"
   }' || echo "Realm may already exist"
+
+# Re-apply sslRequired so a re-run also fixes a realm created earlier.
+curl -s -X PUT \
+  "$KEYCLOAK_URL/admin/realms/$REALM" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"realm": "'$REALM'", "sslRequired": "'$REALM_SSL_REQUIRED'"}' || echo "Could not update realm settings"
 
 # Create client
 echo "Creating client: $CLIENT_ID"
@@ -138,7 +151,7 @@ create_user() {
       "lastName": "'$LAST'",
       "enabled": true,
       "requiredActions": [],
-      "credentials": [{"type": "password", "value": "password123", "temporary": false}]
+      "credentials": [{"type": "password", "value": "'$TEST_USER_PASSWORD'", "temporary": false}]
     }' || echo "User $USERNAME may already exist"
 
   USER_ID=$(curl -s "$KEYCLOAK_URL/admin/realms/$REALM/users?username=$USERNAME&exact=true" \
@@ -166,9 +179,9 @@ echo ""
 echo "Realm: $REALM"
 echo "Client: $CLIENT_ID"
 echo ""
-echo "Test Users:"
-echo "  Username: test-user / Password: password123 (Role: USER)"
-echo "  Username: admin-user / Password: password123 (Role: ADMIN)"
+echo "Test Users (password from TEST_USER_PASSWORD):"
+echo "  Username: test-user  (Role: USER)"
+echo "  Username: admin-user (Role: ADMIN)"
 echo ""
 echo "Access Keycloak Admin Console:"
 echo "  $KEYCLOAK_URL"

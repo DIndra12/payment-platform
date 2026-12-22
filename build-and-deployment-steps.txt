@@ -1,0 +1,693 @@
+================================================================================
+ PAYMENT PLATFORM - BUILD AND DEPLOYMENT TO AWS
+ Step-by-step record: Docker images -> Terraform -> ECS -> test -> pause
+================================================================================
+
+ AWS account : 498529855507
+ Region      : ap-south-1 (Asia Pacific - Mumbai)
+ Environment : dev   (resource name prefix: payments-dev)
+ Workstation : Windows 11, PowerShell, Docker Desktop, IntelliJ
+ Deployed on : 18-Dec-2026
+ Result      : Smoke test passed end to end through the AWS load balancer
+               (login -> balance -> payment COMPLETED -> history COMPLETED)
+
+ Values that CHANGE on every rebuild (look them up again, do not copy):
+   ALB address, subnet IDs, security group IDs, secret ARN suffixes,
+   generated passwords.
+
+--------------------------------------------------------------------------------
+ CONTENTS
+--------------------------------------------------------------------------------
+  1. Architecture overview
+  2. Technologies and what each one is used for
+  3. Code and configuration changes made before deploying
+  4. One-time workstation setup
+  5. Deployment steps (what was actually run, in order)
+  6. Pause and resume (cost saving)
+  7. Destroy and rebuild
+  8. Checking data, containers and logs
+  9. Command reference (Terraform, AWS CLI, Docker, scripts)
+ 10. Troubleshooting log (errors seen and how they were fixed)
+ 11. Cost notes
+ 12. Known limits / not production-ready yet
+ 13. File reference
+
+
+================================================================================
+ 1. ARCHITECTURE OVERVIEW
+================================================================================
+
+  Internet (only your IP, 49.207.200.189/32)
+        |
+        v
+  Application Load Balancer (public subnets)
+        |-- /api/v1/*      --> api-gateway-service  (JWT check, routing)
+        |-- /realms/*      --> Keycloak             (login, tokens)
+        |-- /realms/master --> 403 (admin login blocked from internet)
+        v
+  ECS Fargate tasks (private subnets, Cloud Map DNS *.payments.local)
+    api-gateway-service (8080) -> account (8081), fraud (8082), payment (8083),
+                                  notification (8084), transaction-history (8085)
+    payment-service -> account-service, fraud-service   (synchronous, Feign)
+        |                                   |
+        v                                   v
+  Aurora PostgreSQL 16.8              Amazon MSK (Kafka 3.9.x)
+  (Serverless v2, 1 DB per service    payment.completed, payment.failed,
+   + keycloak DB)                     account.debited, account.credited
+
+  Secrets Manager : DB password, JWT secret, Keycloak admin, test-user password
+  CloudWatch Logs : /ecs/payments-dev/<service>
+  ECR             : one image repository per service
+
+
+================================================================================
+ 2. TECHNOLOGIES AND WHAT EACH ONE IS USED FOR
+================================================================================
+
+ Application
+ -----------
+ Java 21                 Language for all six services.
+ Spring Boot             Service framework (web, JPA, actuator health checks).
+ Spring Cloud Gateway    api-gateway-service: routing, JWT validation, rate limit.
+ Spring Kafka            Publishing and consuming events.
+ OpenFeign + Resilience4j payment-service calls to account/fraud with retries
+                         and circuit breakers.
+ Flyway                  Creates/updates tables at service start-up.
+ Maven + Maven Wrapper   Build tool. mvnw downloads the right Maven version.
+ PostgreSQL              Database engine (locally postgres:16, in AWS Aurora 16.8).
+ Apache Kafka            Asynchronous events between services.
+ Keycloak 24             Identity provider: users, login, JWT tokens.
+
+ Patterns used by the application
+ --------------------------------
+ Saga orchestration      payment-service drives fraud check -> debit -> credit.
+ Transactional outbox    Events stored in outbox_event in the same DB
+                         transaction, then published to Kafka by a poller.
+                         Now uses FOR UPDATE SKIP LOCKED (safe with replicas).
+ Idempotency             Idempotency-Key header on payments.
+ CQRS read model         transaction-history-service builds history from events.
+
+ Local tooling
+ -------------
+ Docker / Docker Desktop Builds the service images; runs Terraform and AWS CLI
+                         in containers when Windows blocks the native binaries.
+ Docker Compose          Local stack (Postgres, Kafka, Keycloak, monitoring) and,
+                         with --profile apps, the six services in containers.
+ PowerShell              All deployment commands were run in Windows PowerShell.
+ Terraform 1.9           Infrastructure as code. Run as the Docker image
+                         hashicorp/terraform:1.9 through a "tf" function.
+ AWS CLI v2              ECS tasks, ECR login, logs, secrets, checks.
+
+ AWS services
+ ------------
+ VPC                     Private network: 2 public + 2 private subnets, 2 AZs.
+ Internet Gateway        Internet access for the public subnets (ALB).
+ NAT Gateway             Outbound internet for private tasks (image pulls,
+                         AWS APIs). One shared NAT for dev.
+ S3 Gateway Endpoint     Free; ECR image layers come from S3 without the NAT.
+ Security Groups         Firewall rules: ALB -> gateway only; gateway/payment ->
+                         backends; services -> Aurora/MSK.
+ ECR                     Private Docker image registry, scan on push.
+ ECS on Fargate          Runs the containers without managing servers.
+ Cloud Map               Private DNS names such as account-service.payments.local.
+ Application Load Bal.   Public entry point; routes /api to gateway, /realms to
+                         Keycloak; health checks.
+ Aurora PostgreSQL       Managed database, Serverless v2 (auto-scales capacity).
+ Amazon MSK              Managed Kafka (2 x kafka.t3.small brokers).
+ Secrets Manager         Generated passwords injected into containers.
+ IAM                     ECS execution role (pull images, logs, read secrets),
+                         empty task role.
+ CloudWatch Logs         Container and MSK logs.
+ RDS Query Editor        Browse tables in the console (needs Data API enabled).
+ Billing / Budgets       Cost monitoring and alerts.
+
+
+================================================================================
+ 3. CODE AND CONFIGURATION CHANGES MADE BEFORE DEPLOYING
+================================================================================
+
+ 3.1 Environment variables standardised (all services)
+     DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD, KAFKA_BOOTSTRAP_SERVERS
+     - notification-service had hard-coded localhost URLs and credentials.
+     - DB_PASS -> DB_PASSWORD, KAFKA_BOOTSTRAP -> KAFKA_BOOTSTRAP_SERVERS.
+
+ 3.2 Dockerfiles (all six services)
+     - Build context is now the REPOSITORY ROOT (parent pom.xml is needed).
+       docker build -f <service>/Dockerfile .
+     - Multi-stage: JDK image builds the jar, JRE image runs it as non-root.
+     - .dockerignore added (excludes .git, target, *.md, infrastructure ...).
+
+ 3.3 Line endings
+     - Root mvnw had Windows CRLF endings -> failed in Linux containers.
+     - Converted to LF; .gitattributes now has:  mvnw text eol=lf
+
+ 3.4 docker-compose.yml
+     - Six services added under profile "apps":
+         docker compose --profile apps up -d --build
+     - Backend ports 8081-8085 no longer published (only gateway on 8080).
+     - Kafka healthcheck added.
+
+ 3.5 Outbox locking (payment-service, account-service)
+     - SELECT ... FOR UPDATE SKIP LOCKED in a transaction, batch size 100.
+     - New test OutboxLockingTest; OutboxPublisherTest fixed so it really runs.
+
+ 3.6 Gateway security (api-gateway-service)
+     - /api/v1/accounts/*/debit, /credit and /api/v1/risk/** return 403 to
+       end users (only payment-service may call them, directly).
+     - HS256 fallback token validation is OFF by default
+       (jwt.hs256-fallback.enabled=false). A forged token now gets 401.
+       Only the test suite enables it.
+
+ 3.7 Keycloak init script (infrastructure/keycloak/init-keycloak.sh)
+     - TEST_USER_PASSWORD and REALM_SSL_REQUIRED read from environment
+       (local defaults unchanged, AWS passes a generated password).
+
+ 3.8 Terraform (infrastructure/terraform/)  - new
+     versions.tf, variables.tf, locals.tf, network.tf, security_groups.tf,
+     ecr.tf, aurora.tf, msk.tf, secrets.tf, keycloak.tf, iam.tf, ecs.tf,
+     alb.tf, outputs.tf, terraform.tfvars.example, README.md, .gitignore
+
+ 3.9 Helper scripts (repository root) - new
+     push-images.ps1    build + push all images, verify in ECR
+     run-init-task.ps1  run db-init or keycloak-init and print the log
+     smoke-test-aws.ps1 end-to-end test through the ALB
+     query-db-aws.ps1   read-only SQL against Aurora via an ECS task
+
+
+================================================================================
+ 4. ONE-TIME WORKSTATION SETUP
+================================================================================
+
+ 4.1 Install
+       winget install Amazon.AWSCLI
+       winget install Hashicorp.Terraform      (native exe was later blocked,
+                                                 see troubleshooting #6)
+     Docker Desktop must be installed and running.
+
+ 4.2 AWS credentials (IAM user or SSO role, NOT the root user)
+       aws configure
+       aws sts get-caller-identity       -> Account 498529855507
+
+ 4.3 Budget alert
+     AWS console -> Billing and Cost Management -> Budgets.
+     (The Budgets page always shows region us-east-1; that is normal, billing
+      is global. Resources are in ap-south-1.)
+
+ 4.4 Use PowerShell, not cmd
+     In cmd type "powershell" to switch. Prompt becomes  PS D:\...>
+     IntelliJ: Settings -> Tools -> Terminal -> Shell path = powershell.exe
+
+ 4.5 Terraform through Docker ("tf" function) - paste in EVERY new window
+       function tf {
+         docker run --rm -i `
+           -v "D:\intellij_workspace\develop\payment-platform\infrastructure:/infra" `
+           -v "$env:USERPROFILE\.aws:/root/.aws" -e AWS_PROFILE `
+           -w /infra/terraform `
+           hashicorp/terraform:1.9 @args
+       }
+
+ 4.6 Optional: AWS CLI through Docker (only if aws.exe is blocked)
+       function aws { docker run --rm -i -v "$env:USERPROFILE\.aws:/root/.aws" `
+                      -e AWS_PROFILE amazon/aws-cli @args }
+     (Not needed here: aws.exe 2.44.3 worked.)
+
+
+================================================================================
+ 5. DEPLOYMENT STEPS (WHAT WAS ACTUALLY RUN, IN ORDER)
+================================================================================
+
+ STEP 1 - Verify images build and run locally
+ --------------------------------------------
+   cd D:\intellij_workspace\develop\payment-platform
+   docker compose --profile apps build
+   docker compose --profile apps up -d
+   (all six services healthy; payment flow tested through localhost:8080)
+
+ STEP 2 - Configure Terraform variables
+ --------------------------------------
+   cd D:\intellij_workspace\develop\payment-platform\infrastructure\terraform
+   copy terraform.tfvars.example terraform.tfvars
+
+   Find your public IP (NOT the ipconfig 192.168.x.x address):
+     (Invoke-RestMethod https://checkip.amazonaws.com).Trim()
+     -> 49.207.200.189
+
+   Final terraform.tfvars (non-comment lines):
+     region                = "ap-south-1"
+     environment           = "dev"
+     alb_ingress_cidrs     = ["49.207.200.189/32"]
+     deploy_services       = false        (true after images are pushed)
+     aurora_engine_version = "16.8"
+
+ STEP 3 - Create the infrastructure (services at 0 tasks)
+ --------------------------------------------------------
+   Remove-Item -Recurse -Force .terraform     (old blocked Windows provider)
+   tf init
+   tf plan                                    (read the plan, 0 to destroy)
+   tf apply                                   (type yes; ~30-45 min, MSK slowest)
+
+   Several attempts were needed (see troubleshooting #8-#10). Final apply:
+     "Apply complete! Resources: 14 added, 0 changed, 1 destroyed."
+     (the 1 destroyed = old MSK configuration replaced for Kafka 3.9.x)
+
+   Back up the state file after every apply:
+     Copy-Item terraform.tfstate "D:\tfstate-backup-$(Get-Date -Format yyyyMMdd-HHmm).tfstate"
+
+ STEP 4 - Create the databases (one-off db-init task)
+ ----------------------------------------------------
+   Used at the time (command printed by Terraform, then pasted and run):
+     tf output -raw db_init_command
+     aws ecs run-task --region ap-south-1 --cluster payments-dev --launch-type FARGATE `
+       --task-definition payments-dev-db-init --network-configuration `
+       "awsvpcConfiguration={subnets=[<subnet-a>,<subnet-b>],securityGroups=[<sg>],assignPublicIp=DISABLED}"
+     aws logs tail /ecs/payments-dev/db-init --region ap-south-1 --since 15m
+
+   Easier now (looks up IDs itself, waits, prints log):
+     cd D:\intellij_workspace\develop\payment-platform
+     powershell -ExecutionPolicy Bypass -File .\run-init-task.ps1 -Task db-init
+
+   Expected log:
+     created: account_db, fraud_db, payment_db, notification_db,
+              transaction_history_db, keycloak
+
+ STEP 5 - Build and push the Docker images to ECR
+ ------------------------------------------------
+   Login (username is literally "AWS"; the password is a temporary token):
+     aws ecr get-login-password --region ap-south-1 | docker login --username AWS `
+       --password-stdin 498529855507.dkr.ecr.ap-south-1.amazonaws.com
+     -> Login Succeeded
+
+   Build + push all six (from repo root):
+     cd D:\intellij_workspace\develop\payment-platform
+     powershell -ExecutionPolicy Bypass -File .\push-images.ps1
+     -> ALL PUSHED
+
+   Verify:
+     foreach ($s in 'api-gateway-service','account-service','fraud-service','payment-service','notification-service','transaction-history-service') {
+       "$s : " + (aws ecr describe-images --region ap-south-1 --repository-name "payments/$s" --image-ids imageTag=latest --query "imageDetails[0].imagePushedAt" --output text --no-cli-pager)
+     }
+     -> each line shows a push time
+
+ STEP 6 - Start the services and Keycloak
+ ----------------------------------------
+   cd D:\intellij_workspace\develop\payment-platform\infrastructure\terraform
+   (Get-Content terraform.tfvars) -replace 'deploy_services = false','deploy_services = true' | Set-Content terraform.tfvars
+   Select-String -Path terraform.tfvars -Pattern deploy_services     -> true
+   tf plan          (only in-place changes "~", 0 to destroy)
+   tf apply         (type yes)
+
+   Wait 5-8 minutes, then:
+     aws ecs describe-services --region ap-south-1 --cluster payments-dev `
+       --services keycloak api-gateway-service account-service fraud-service payment-service notification-service transaction-history-service `
+       --query "services[].[serviceName,runningCount,desiredCount]" --output table --no-cli-pager
+     -> every row  1 | 1
+
+ STEP 7 - Initialise Keycloak (realm, client, roles, test users)
+ ---------------------------------------------------------------
+   Check Keycloak is ready:
+     aws logs tail /ecs/payments-dev/keycloak --region ap-south-1 --since 15m | Select-String "started in"
+   Run:
+     powershell -ExecutionPolicy Bypass -File .\run-init-task.ps1 -Task keycloak-init
+     -> "Keycloak initialization completed!"
+   (At the time: tf output -raw keycloak_init_command, then paste the line.)
+
+ STEP 8 - End-to-end smoke test
+ ------------------------------
+   cd D:\intellij_workspace\develop\payment-platform
+   powershell -ExecutionPolicy Bypass -File .\smoke-test-aws.ps1
+
+   Actual result:
+     0. Public IP           49.207.200.189
+     1. Gateway health      UP
+     2. Test-user password  ok (length 24)
+     3. Keycloak token      ok
+     4. Balance before      10000.0000
+     5. Payment of 100.00   status COMPLETED
+     6. Balance after       10000.0000 -> 9900.0000
+     7. History             COMPLETED  events: account.debited,
+                            account.credited, payment.completed
+     SMOKE TEST PASSED
+
+ STEP 9 - Enable console table browsing (RDS Data API)
+ -----------------------------------------------------
+   Terraform: aurora_enable_data_api = true (default) -> enable_http_endpoint
+   tf apply     (1 to change, in place)
+   Check:
+     aws rds describe-db-clusters --region ap-south-1 --db-cluster-identifier payments-dev-aurora `
+       --query "DBClusters[0].HttpEndpointEnabled" --output text --no-cli-pager   -> True
+
+ STEP 10 - Pause (cost saving)
+ -----------------------------
+   cd D:\intellij_workspace\develop\payment-platform\infrastructure\terraform
+   (Get-Content terraform.tfvars) -replace 'deploy_services = true','deploy_services = false' | Set-Content terraform.tfvars
+   tf apply
+   ECS console still shows services "Active" - expected (see troubleshooting #20).
+
+
+================================================================================
+ 6. PAUSE AND RESUME
+================================================================================
+
+ Pause (containers to 0 tasks; data, images, passwords, URL kept)
+   cd ...\infrastructure\terraform
+   (Get-Content terraform.tfvars) -replace 'deploy_services = true','deploy_services = false' | Set-Content terraform.tfvars
+   tf apply
+   Optional, saves more (max 7 days, AWS restarts it automatically):
+     aws rds stop-db-cluster --region ap-south-1 --db-cluster-identifier payments-dev-aurora --no-cli-pager
+
+ Check paused
+   aws ecs describe-services ... --query "services[].[serviceName,status,runningCount,desiredCount]" --output table
+   -> ACTIVE | 0 | 0  for every service
+
+ Resume
+   1. New PowerShell window: cd to infrastructure\terraform, paste the tf function.
+   2. Check IP still 49.207.200.189 (else update alb_ingress_cidrs).
+   3. If Aurora was stopped:
+        aws rds start-db-cluster --region ap-south-1 --db-cluster-identifier payments-dev-aurora --no-cli-pager
+      wait ~5 minutes.
+   4. (Get-Content terraform.tfvars) -replace 'deploy_services = false','deploy_services = true' | Set-Content terraform.tfvars
+      tf apply
+   5. Wait 5-8 min, describe-services -> 1 | 1
+   6. powershell -ExecutionPolicy Bypass -File .\smoke-test-aws.ps1
+   No need to rerun db-init, keycloak-init or push-images.
+
+ Deploy new code while running
+   powershell -ExecutionPolicy Bypass -File .\push-images.ps1
+   aws ecs update-service --region ap-south-1 --cluster payments-dev --service <service> --force-new-deployment --no-cli-pager
+
+
+================================================================================
+ 7. DESTROY AND REBUILD
+================================================================================
+
+ Destroy (cost to ~0; ALL AWS data lost: databases, Kafka, images, secrets, logs)
+   cd ...\infrastructure\terraform
+   Copy-Item terraform.tfstate "D:\tfstate-backup-$(Get-Date -Format yyyyMMdd-HHmm).tfstate"
+   tf plan -destroy
+   tf destroy                         (type yes; 20-30 min; rerun if it stops)
+   tf state list                      (should be empty)
+   aws resourcegroupstaggingapi get-resources --region ap-south-1 `
+     --tag-filters Key=Project,Values=payments --query "ResourceTagMappingList[].ResourceARN" --output text
+   Kept: your code, tfvars, scripts, IAM user, budget, local Docker.
+   May remain: /aws/ecs/containerinsights/payments-dev/performance log group.
+
+ Rebuild (same as section 5)
+   0. tf function, check IP, set deploy_services = false
+   1. tf plan ; tf apply
+   2. run-init-task.ps1 -Task db-init
+   3. push-images.ps1
+   4. deploy_services = true ; tf apply ; wait ; describe-services
+   5. run-init-task.ps1 -Task keycloak-init
+   6. smoke-test-aws.ps1
+   7. back up terraform.tfstate
+   New after rebuild: ALB URL, empty databases (only seed accounts), new
+   passwords, new Aurora secret ARN for Query editor.
+
+
+================================================================================
+ 8. CHECKING DATA, CONTAINERS AND LOGS
+================================================================================
+
+ Always set the console region (top right) to Asia Pacific (Mumbai).
+ Account menu must show 4985-2985-5507.
+
+ Containers : ECS -> Clusters -> payments-dev -> Services / Tasks / Logs / Events
+ Images     : ECR -> Repositories -> payments/...
+ Logs       : CloudWatch -> Log groups -> /ecs/payments-dev/<service>
+ Database   : RDS -> Databases -> payments-dev-aurora (server metrics only)
+
+ Table data - RDS Query editor
+   RDS -> Query editor
+     Cluster   : payments-dev-aurora
+     Username  : Connect with a Secrets Manager ARN
+     Secret ARN: tf output -raw aurora_master_secret_arn
+     Database  : account_db (or payment_db, transaction_history_db, notification_db)
+   Tabs: Editor / Recent / Saved queries (saved queries store SQL only).
+   WARNING: connects as master user - only run SELECT.
+
+ Table data - read-only script
+   powershell -ExecutionPolicy Bypass -File .\query-db-aws.ps1
+   powershell -ExecutionPolicy Bypass -File .\query-db-aws.ps1 -Database payment_db `
+     -Sql "SELECT * FROM payments ORDER BY created_at DESC LIMIT 50"
+
+ Tables
+   account_db              accounts (balance), ledger_entries, outbox_event
+   payment_db              payments, outbox_event
+   transaction_history_db  transaction_history, processed_event
+   notification_db         notification_log
+
+ Useful SQL
+   SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY 1;
+   SELECT * FROM accounts;
+   SELECT * FROM ledger_entries ORDER BY created_at DESC LIMIT 50;
+
+
+================================================================================
+ 9. COMMAND REFERENCE
+================================================================================
+
+ Terraform (run as "tf" from infrastructure\terraform)
+ -----------------------------------------------------
+   tf init                         download providers (into .terraform/)
+   tf validate                     check syntax
+   tf fmt                          format .tf / .tfvars files
+   tf plan                         preview changes
+   tf apply                        create / change resources (type yes)
+   tf plan -destroy                preview deleting everything
+   tf destroy                      delete everything Terraform created
+   tf output                       show all outputs
+   tf output -raw db_init_command
+   tf output -raw keycloak_init_command
+   tf output -raw public_base_url
+   tf output -raw keycloak_token_url
+   tf output -raw aurora_master_secret_arn
+   tf output -raw keycloak_test_user_password_secret_arn
+   tf output -json ecr_repository_urls
+   tf state list                   list managed resources
+   tf state show aws_rds_cluster.this | Select-String engine_version
+
+ AWS CLI
+ -------
+   aws --version
+   aws sts get-caller-identity
+   aws rds describe-db-engine-versions --engine aurora-postgresql --region ap-south-1 `
+     --query "DBEngineVersions[?starts_with(EngineVersion,'16.')].EngineVersion" --output text
+   aws kafka list-kafka-versions --region ap-south-1 --query "KafkaVersions[?Status=='ACTIVE'].Version" --output text
+   aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin <registry>
+   aws ecr describe-images --region ap-south-1 --repository-name payments/<service> --image-ids imageTag=latest
+   aws ecs run-task ... (see step 4)
+   aws ecs list-tasks --region ap-south-1 --cluster payments-dev --family payments-dev-db-init [--desired-status STOPPED]
+   aws ecs describe-services --region ap-south-1 --cluster payments-dev --services <names> --query ... --output table
+   aws ecs describe-services ... --query "services[0].events[0:5].message"     (why a task stopped)
+   aws ecs update-service --region ap-south-1 --cluster payments-dev --service <service> --force-new-deployment
+   aws logs tail /ecs/payments-dev/<service> --region ap-south-1 --since 15m [--follow]
+   aws secretsmanager get-secret-value --region ap-south-1 --secret-id payments/dev/keycloak/test-user-password --query SecretString --output text
+   aws rds describe-db-clusters --region ap-south-1 --db-cluster-identifier payments-dev-aurora --query "DBClusters[0].HttpEndpointEnabled"
+   aws rds stop-db-cluster  --region ap-south-1 --db-cluster-identifier payments-dev-aurora
+   aws rds start-db-cluster --region ap-south-1 --db-cluster-identifier payments-dev-aurora
+   Add --no-cli-pager to avoid the CLI waiting in a pager.
+
+ Docker
+ ------
+   docker compose --profile apps up -d --build      local full stack
+   docker compose --profile apps stop | down [-v]
+   docker build -f <service>/Dockerfile -t <image> .   (from repo root)
+   docker push <image>
+
+ Scripts (repo root, run with powershell -ExecutionPolicy Bypass -File)
+ ----------------------------------------------------------------------
+   .\push-images.ps1                         build + push + verify
+   .\run-init-task.ps1 -Task db-init         create databases
+   .\run-init-task.ps1 -Task keycloak-init   create realm / users
+   .\smoke-test-aws.ps1                      end-to-end test
+   .\query-db-aws.ps1 [-Database ..] [-Sql ..]  read-only SQL
+
+
+================================================================================
+ 10. TROUBLESHOOTING LOG (ERRORS SEEN AND HOW THEY WERE FIXED)
+================================================================================
+
+ #1  Docker daemon not running
+     Error : failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine
+     Cause : Docker Desktop was not started.
+     Fix   : Start Docker Desktop and wait until "docker info" answers.
+
+ #2  docker build: parent POM not found
+     Error : Non-resolvable parent POM for com.payments:payment-service ...
+             'parent.relativePath' points at wrong local POM
+     Cause : Dockerfiles built from the service folder; parent pom.xml is in
+             the repository root.
+     Fix   : Dockerfiles changed to build from the repo root:
+             docker build -f <service>/Dockerfile .
+
+ #3  ./mvnw exit code 127 in Docker build
+     Cause : Root mvnw had Windows CRLF line endings (git autocrlf).
+     Fix   : Converted to LF; added "mvnw text eol=lf" to .gitattributes.
+
+ #4  Gateway tests 401 for "valid" test tokens
+     Cause : Test token secret differed from the gateway's fallback secret.
+     Fix   : api-gateway-service/src/test/resources/application.properties
+             sets the same secret and enables the HS256 fallback for tests only.
+     Note  : 17 of 63 gateway tests were already failing before; unchanged.
+
+ #5  OutboxPublisherTest never ran / failed
+     Errors: No qualifying bean of type OutboxPublisher;
+             Invalid value none for configuration acks
+     Cause : Test profile disables the publisher and sets acks=none.
+     Fix   : Test enables the publisher and uses acks=1.
+
+ #6  terraform plan: provider blocked by Windows
+     Error : fork/exec ...terraform-provider-aws_v5.100.0_x5.exe:
+             An Application Control policy has blocked this file
+     Cause : Smart App Control / WDAC blocks the downloaded provider exe.
+     Fix   : Run Terraform in Docker via the "tf" function (section 4.5).
+             Delete the old .terraform folder first.
+
+ #7  Remove-Item not recognized / rmdir /s /q fails
+     Error : 'Remove-Item' is not recognized ... (cmd)
+             A positional parameter cannot be found that accepts argument '/q' (PowerShell)
+     Cause : PowerShell command typed in cmd, then cmd syntax in PowerShell.
+     Fix   : Use PowerShell and:  Remove-Item -Recurse -Force .terraform
+
+ #8  Aurora default version not found
+     Error : reading RDS engine versions ... InvalidParameterCombination:
+             RDS can't find a default engine version.
+     Cause : Terraform looked up the "default" 16.x version; region has none.
+     Fix   : (first try latest = true -> also failed, see #9)
+
+ #9  No RDS engine versions found
+     Error : no RDS engine versions found: &{DBParameterGroupFamily:...}
+     Fix   : Removed the lookup. Version is now the variable
+             aurora_engine_version, set in terraform.tfvars ("16.8").
+             Terraform ignores later automatic minor upgrades.
+
+ #10 Terraform keeps asking "var.aurora_engine_version Enter a value"
+     Cause : Variable had no default and was not in terraform.tfvars.
+     Fix   : Added  aurora_engine_version = "16.8"  to terraform.tfvars
+             (value read from the state:  tf state show aws_rds_cluster.this).
+             Tip: Ctrl+C at the prompt instead of guessing; run tf plan
+             successfully before tf apply.
+
+ #11 MSK rejected Kafka 3.6.0
+     Error : BadRequestException: Standard instance types are not supported
+             for Kafka version 3.6.0. Valid values: [3.8.x, 3.9.x, ... 4.2.x.kraft]
+     Fix   : msk_kafka_version default changed to "3.9.x". Re-ran tf apply;
+             Aurora already existed and was kept (state file).
+
+ #12 db-init never ran
+     Symptom: list-tasks returned None; logs empty.
+     Cause : "tf output -raw db_init_command" only PRINTS the command.
+     Fix   : Paste and run the printed aws ecs run-task line
+             (now: run-init-task.ps1 -Task db-init).
+
+ #13 run-task output looked like the command itself
+     Fix   : Confirmed aws.exe works (Get-Command aws; aws --version), re-ran
+             with --query "{task:tasks[0].taskArn,failures:failures}" --output json.
+             Fallback for quoting problems: --network-configuration file://netcfg.json
+
+ #14 ECR login - which username/password?
+     Answer: Do NOT use your console username/password. Username is literally
+             "AWS"; password is the token from "aws ecr get-login-password".
+             Never paste real credentials into commands or chats.
+
+ #15 docker build: invalid tag ":latest"
+     Error : ERROR: failed to build: invalid tag ":latest": invalid reference format
+     Cause : $repos variable empty in a new PowerShell window.
+     Fix   : Build the tag from the registry name directly
+             (now: push-images.ps1).
+
+ #16 ECR shows "None" for every image after "ALL PUSHED"
+     Cause : Only the last line (Write-Host "ALL PUSHED") was executed; the
+             multi-line loop was not pasted completely.
+     Fix   : Created push-images.ps1 so nothing has to be pasted.
+
+ #17 contains() error in the image check
+     Error : In function contains(), invalid type for value: None ...
+     Cause : Docker Desktop pushes untagged attestation manifests; the check
+             query failed on them (images were fine).
+     Fix   : Check uses --image-ids imageTag=latest.
+
+ #18 Invoke-RestMethod: Invalid URI: The hostname could not be parsed
+     Cause : $base empty (variable not set in this window / tf output empty).
+     Fix   : smoke-test-aws.ps1 with the URL looked up from the ALB name.
+
+ #19 Smoke test hung at "Test-user password from Secrets Manager"
+     Fix   : That step now runs in a background job with a 30 s timeout and
+             prints the AWS error. Next run passed.
+
+ #20 ECS console shows services "Active" after pausing
+     Answer: Expected. "Active" = service definition exists. Check the task
+             counts: runningCount 0 / desiredCount 0 = paused, no Fargate cost.
+
+ #21 Smoke test while paused
+     Result: Fails at step 1 with HTTP 503 (ALB has no gateway task).
+             Script now says so instead of blaming the IP.
+
+ #22 ipconfig shows 192.168.68.100 / 172.24.80.1 / IPv6 - which IP?
+     Answer: None of them. Use the public IPv4 from checkip.amazonaws.com
+             (49.207.200.189). 192.168.x is the home Wi-Fi address,
+             172.24.x is WSL, the ALB is IPv4-only.
+
+ Preventive fixes made before they could fail
+ #23 RDS-managed password rotates every 7 days; services read it only at
+     start -> DB connections would fail after rotation.
+     Fix: Terraform generates the password and stores it in Secrets Manager
+          without automatic rotation.
+ #24 Gateway accepted HS256 tokens signed with the secret committed in git.
+     Fix: fallback disabled outside tests; forged token -> 401 (tested).
+
+
+================================================================================
+ 11. COST NOTES (rough estimates, check Billing -> Cost Explorer)
+================================================================================
+
+   Running everything             ~$10-13 per day
+   Paused (deploy_services=false) ~$5-8 per day
+     still charging: MSK (~$2-3), Aurora min capacity (~$1.5),
+     NAT gateway (~$1.3), ALB (~$0.6), public IPv4 (~$0.3), small items
+   Paused + Aurora stopped        ~$4-6 per day (Aurora auto-starts after 7 days)
+   Destroyed                      ~$0
+
+   Rule of thumb: pause for a day or two, destroy for longer.
+   Possible future "full pause" switch (not built): also remove NAT + MSK and
+   let Aurora auto-pause -> ~$1/day idle, ~40 min to resume.
+
+
+================================================================================
+ 12. KNOWN LIMITS / NOT PRODUCTION-READY YET
+================================================================================
+
+   - HTTP only: needs a domain + ACM certificate (certificate_arn,
+     public_hostname). Logins currently travel unencrypted.
+   - Keycloak test users exist (test-user, admin-user, support-user).
+   - No CI/CD pipeline (images pushed by hand).
+   - 17 pre-existing failing gateway tests; default "mvn test" does not run them.
+   - Kafka plaintext inside the VPC (port 9092).
+   - All services use the Aurora master user.
+   - No service-to-service authentication (security groups only).
+   - No WAF, alarms or autoscaling. Keycloak runs as a single task.
+   - Terraform state is local only: back up terraform.tfstate after each apply.
+
+
+================================================================================
+ 13. FILE REFERENCE
+================================================================================
+
+   docker-compose.yml                         local stack (+ profile apps)
+   */Dockerfile                               image build (repo-root context)
+   .dockerignore, .gitattributes              build context, line endings
+   infrastructure/keycloak/init-keycloak.sh   realm / users setup
+   infrastructure/postgres/init.sql           local databases
+   infrastructure/terraform/*.tf              AWS infrastructure
+   infrastructure/terraform/terraform.tfvars  your settings (git-ignored)
+   infrastructure/terraform/terraform.tfstate record of AWS resources (BACK UP)
+   infrastructure/terraform/README.md         Terraform details
+   push-images.ps1                            build + push images
+   run-init-task.ps1                          db-init / keycloak-init
+   smoke-test-aws.ps1                         end-to-end test
+   query-db-aws.ps1                           read-only SQL
+   build-and-deployment-steps.txt             this document
+
+================================================================================
+ END
+================================================================================
