@@ -23,3 +23,4 @@
 
 # Shell scripts run inside Linux containers - keep LF even on Windows
 *.sh text eol=lf
+mvnw text eol=lf

@@ -158,8 +158,9 @@ class GatewayIntegrationTest {
     }
 
     @Test
-    void testFraudServicePathRouting() {
-        // Test: /api/v1/risk/** patterns route correctly
+    void testFraudServicePathIsNotExposedToEndUsers() {
+        // Test: /api/v1/risk/** is internal (payment-service calls fraud-service directly),
+        // so an authenticated end user is refused at the gateway instead of being routed.
 
         webTestClient
                 .post()
@@ -169,7 +170,55 @@ class GatewayIntegrationTest {
                 .bodyValue("{\"amount\": 50}")
                 .exchange()
                 .expectStatus()
-                .isNotFound();  // Not running, but routing attempted
+                .isForbidden();
+    }
+
+    // ==================== Internal-only Endpoint Tests ====================
+
+    @Test
+    void testAccountDebitAndCreditAreNotExposedToEndUsers() {
+        // Test: debit/credit are called only by payment-service's saga. An authenticated
+        // end user must not be able to move money through the gateway.
+
+        for (String operation : new String[] {"debit", "credit"}) {
+            webTestClient
+                    .post()
+                    .uri("/api/v1/accounts/123/" + operation)
+                    .header("Authorization", "Bearer " + validToken)
+                    .header("Content-Type", "application/json")
+                    .bodyValue("{\"amount\": 1, \"referenceId\": \"x\"}")
+                    .exchange()
+                    .expectStatus()
+                    .isForbidden();
+        }
+    }
+
+    @Test
+    void testInternalEndpointsStillRequireAuthentication() {
+        // Test: the internal-only route validates the JWT first, so anonymous callers get 401, not 403.
+
+        for (String path : new String[] {
+                "/api/v1/accounts/123/debit", "/api/v1/accounts/123/credit", "/api/v1/risk/evaluate"}) {
+            webTestClient
+                    .post()
+                    .uri(path)
+                    .exchange()
+                    .expectStatus()
+                    .isUnauthorized();
+        }
+    }
+
+    @Test
+    void testPublicAccountEndpointsAreStillRouted() {
+        // Test: blocking debit/credit must not affect the public account endpoints.
+
+        webTestClient
+                .get()
+                .uri("/api/v1/accounts/123/balance")
+                .header("Authorization", "Bearer " + validToken)
+                .exchange()
+                .expectStatus()
+                .value(status -> org.assertj.core.api.Assertions.assertThat(status).isNotEqualTo(403));
     }
 
     // ==================== Health Check Tests ====================

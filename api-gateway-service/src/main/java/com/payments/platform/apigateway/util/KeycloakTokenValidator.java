@@ -43,6 +43,15 @@ public class KeycloakTokenValidator {
     @Value("${jwt.secret:your-super-secret-key-that-is-at-least-32-characters-long-for-hs256}")
     private String fallbackSecret;
 
+    /**
+     * Accept HS256 tokens signed with {@code jwt.secret} when Keycloak validation fails.
+     * Off by default: anyone holding the secret could mint tokens for any user, bypassing
+     * Keycloak. Only the test suite turns it on (src/test/resources/application.properties),
+     * because TestTokenGenerator signs tokens locally.
+     */
+    @Value("${jwt.hs256-fallback.enabled:false}")
+    private boolean hs256FallbackEnabled;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
     private Map<String, PublicKey> cachedKeys;
     private long keysCacheTime;
@@ -56,9 +65,14 @@ public class KeycloakTokenValidator {
             return claims;
 
         } catch (Exception keycloakException) {
-            log.debug("Keycloak validation failed ({}), trying fallback...", keycloakException.getMessage());
+            if (!hs256FallbackEnabled) {
+                log.warn("Token validation failed: {}", keycloakException.getMessage());
+                throw new JwtValidationException("Token validation failed", keycloakException);
+            }
 
-            // Fallback to local secret validation (useful for testing)
+            log.debug("Keycloak validation failed ({}), trying HS256 fallback...", keycloakException.getMessage());
+
+            // Fallback to local secret validation (tests only, see hs256FallbackEnabled)
             try {
                 return validateWithLocalSecret(token);
             } catch (Exception e) {
