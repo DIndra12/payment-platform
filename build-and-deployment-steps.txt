@@ -691,3 +691,47 @@
 ================================================================================
  END
 ================================================================================
+
+ARN value to connect Aurora DB - arn:aws:secretsmanager:ap-south-1:498529855507:secret:payments/dev/aurora/master-Nw7NOO
+
+================================================================================
+
+
+
+
+================================================================================
+ 14. TESTING URL AND LOGIN  (added 30-Dec-2026)
+================================================================================
+
+ Home page     : https://bank.dblakvenvisishta.com
+ Payment page  : https://bank.dblakvenvisishta.com/pay
+
+ Username      : test-user
+ Password      : test-user
+
+ TEST DATA ONLY. The site is open to any IP address and this password is easy
+ to guess. Do not commit this section to a public repository.
+
+ How to test
+   1. Open the payment page and sign in.
+   2. Debitor (payer)  : 11111111-1111-1111-1111-111111111111
+      Creditor (payee) : 22222222-2222-2222-2222-222222222222
+      Amount           : 100       Currency : INR
+   3. Click Pay. Expected: "Payment <id> completed."
+      An amount above 10000 is rejected by the fraud check.
+
+ admin-user and support-user use a different password, stored in Secrets Manager
+ (payments/dev/keycloak/test-user-password).
+
+ Changes since the sections above
+   - HTTPS and the custom domain are enabled (replaces "HTTP only" in section 12).
+   - Access is open to all IPs: alb_ingress_cidrs = ["0.0.0.0/0"].
+   - The test-user password was changed directly in Keycloak. After a destroy and
+     rebuild it is a random value again.
+   - smoke-test-aws.ps1 needs -BaseUrl https://bank.dblakvenvisishta.com, and its
+     sign-in step now fails because it reads the old password from Secrets Manager.
+   - The UI image is separate from push-images.ps1. After a rebuild, push
+     payment-ui/ to the payments/web-ui repository.
+   - When not testing, set deploy_services = false and run "tf apply".
+
+================================================================================

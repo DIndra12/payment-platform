@@ -80,6 +80,9 @@ locals {
       TRANSACTION_HISTORY_SERVICE_URL = local.service_url["transaction-history-service"]
       KEYCLOAK_ISSUER_URI             = local.oidc_issuer_uri
       KEYCLOAK_JWK_SET_URI            = local.oidc_jwk_set_uri
+      # Public ALB: expose only the health check, without component details.
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE = "health"
+      MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS   = "never"
     })
   }
 
