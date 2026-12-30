@@ -64,14 +64,8 @@ public class JwtAuthenticationFilter extends AbstractGatewayFilterFactory<JwtAut
     public GatewayFilter apply(Config config) {
         return (exchange, chain) -> {
             try {
-                // Check if this is account creation (POST /api/v1/accounts/{id})
-                // These requests are allowed without JWT for E2E testing setup
                 String method = exchange.getRequest().getMethod().name();
                 String path = exchange.getRequest().getPath().value();
-                if ("POST".equals(method) && path.matches("^/api/v1/accounts/[a-f0-9\\-]+/?$")) {
-                    log.info("Allowing account creation without JWT: {}", path);
-                    return chain.filter(exchange);
-                }
 
                 // 1. Get request headers
                 HttpHeaders headers = exchange.getRequest().getHeaders();
